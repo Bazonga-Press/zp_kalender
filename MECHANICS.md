@@ -3,6 +3,16 @@
 Quelle: Zeta Producer 17.2.6. Angaben mit Funktionsadresse (native) bzw. Metadaten-Token (.NET)
 oder Datei:Zeile (Bausteine).
 
+## Mehrere Kalender (neu, Version 0.2.0)
+* Beliebig viele Kalender, jeder mit eigenen Terminen und eigenen Einstellungen der Übersicht; Auswahl,
+  Anlegen, Umbenennen und Löschen oben links. Namen müssen eindeutig sein (Groß-/Kleinschreibung egal).
+* Ohne gespeicherte Datei gibt es keinen Kalender und keine Beispieltermine; das Programm zeigt eine
+  Begrüßung mit „Ersten Kalender anlegen“. Beispieltermine erscheinen nur in Prüfbildern (--screenshot).
+* Speicherformat 2: `{version, calendars:[{name, data:{events, settings, next_id}}], current}`.
+  Eine Datei im alten Format wird zu einem Kalender „Veranstaltungen“ (bzw. der Überschrift);
+  unveränderte Beispieltermine früherer Versionen (id 1–4, Name/Ort/Text wie erzeugt) werden dabei weggelassen.
+  Bleiben weder Termine noch geänderte Einstellungen übrig, entsteht kein Kalender.
+
 ## Einbinden in Zeta Producer (neu)
 * Der Baustein „Quelltext (HTML, PHP, JS…)“ gibt sein Feld `Text` unverändert aus
   (`Packaging\Widgets\quelltext-(html)\standard.html`: `article.value('Text')`). Die App erzeugt dafür

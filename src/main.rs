@@ -101,8 +101,19 @@ struct DayPopup {
     pos: egui::Pos2,
 }
 
+/// The small dialog for a new calendar's or a renamed calendar's name.
+struct CalDialog {
+    rename: bool,
+    name: String,
+    error: Option<String>,
+}
+
 struct App {
+    /// All calendars; the open one's working copy is `data` (written back by `sync`).
+    store: model::Store,
     data: Data,
+    cal_dialog: Option<CalDialog>,
+    confirm_cal_delete: bool,
     path: PathBuf,
     persist: bool,
     selected: Option<usize>,
@@ -139,20 +150,24 @@ impl App {
         setup_style(&cc.egui_ctx);
         let path = data_path();
         let persist = shot.is_none();
-        let data = if persist {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Data>(&s).ok())
-                .unwrap_or_else(model::sample_data)
+        // Without a saved file there is no calendar and no sample events; the sample calendar
+        // only appears in pictures taken with --screenshot.
+        let store = if persist {
+            std::fs::read_to_string(&path).ok().and_then(|s| model::Store::from_json(&s)).unwrap_or_default()
         } else {
-            model::sample_data()
+            model::Store::sample()
         };
+        let data = store.calendars.get(store.current).map(|c| c.data.clone()).unwrap_or_default();
+        let selected = if data.events.is_empty() { None } else { Some(0) };
         let t = today();
         Self {
+            store,
             data,
+            cal_dialog: None,
+            confirm_cal_delete: false,
             path,
             persist,
-            selected: Some(0),
+            selected,
             tab: Tab::List,
             edit: None,
             confirm_delete: None,
@@ -180,14 +195,94 @@ impl App {
         }
     }
 
+    fn has_cal(&self) -> bool {
+        !self.store.calendars.is_empty()
+    }
+
+    /// Write the open calendar's working copy back into the store.
+    fn sync(&mut self) {
+        let cur = self.store.current;
+        if let Some(c) = self.store.calendars.get_mut(cur) {
+            c.data = self.data.clone();
+        }
+    }
+
+    /// Open another calendar (the current one is kept as it is).
+    fn switch_to(&mut self, i: usize) {
+        if i >= self.store.calendars.len() {
+            return;
+        }
+        self.sync();
+        self.store.current = i;
+        self.data = self.store.calendars[i].data.clone();
+        self.selected = if self.data.events.is_empty() { None } else { Some(0) };
+        self.edit = None;
+        self.popup = None;
+        self.confirm_delete = None;
+        self.f_venue.clear();
+        self.f_genre.clear();
+        self.f_from.clear();
+        self.f_to.clear();
+        self.search.clear();
+        self.save();
+        self.status = format!("Kalender „{}“ geöffnet.", self.store.calendars[i].name);
+    }
+
+    fn new_calendar(&mut self, name: &str) {
+        self.sync();
+        let settings = model::Settings { headline: name.to_string(), ..Default::default() };
+        self.store.calendars.push(model::Calendar {
+            name: name.to_string(),
+            data: Data { events: Vec::new(), settings, next_id: 1 },
+        });
+        let i = self.store.calendars.len() - 1;
+        self.store.current = i;
+        self.data = self.store.calendars[i].data.clone();
+        self.selected = None;
+        self.edit = None;
+        self.popup = None;
+        self.save();
+        self.status = format!("Kalender „{name}“ angelegt.");
+    }
+
+    fn rename_calendar(&mut self, name: &str) {
+        let cur = self.store.current;
+        if let Some(c) = self.store.calendars.get_mut(cur) {
+            c.name = name.to_string();
+        }
+        self.save();
+    }
+
+    fn delete_calendar(&mut self) {
+        if !self.has_cal() {
+            return;
+        }
+        let cur = self.store.current;
+        let name = self.store.calendars.remove(cur).name;
+        self.store.current = cur.min(self.store.calendars.len().saturating_sub(1));
+        self.data = self.store.calendars.get(self.store.current).map(|c| c.data.clone()).unwrap_or_default();
+        self.selected = if self.data.events.is_empty() { None } else { Some(0) };
+        self.edit = None;
+        self.popup = None;
+        self.confirm_delete = None;
+        self.save();
+        self.status = format!("Kalender „{name}“ gelöscht.");
+    }
+
+    fn current_name(&self) -> String {
+        self.store.calendars.get(self.store.current).map(|c| c.name.clone()).unwrap_or_default()
+    }
+
     fn save(&mut self) {
         if !self.persist {
             return;
         }
+        self.sync();
+        self.store.version = 2;
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match serde_json::to_string_pretty(&self.data) {
+        match serde_json::to_string_pretty(&self.store) {
             Ok(s) => match std::fs::write(&self.path, s) {
                 Ok(_) => self.status = "Gespeichert.".into(),
                 Err(e) => self.status = format!("Speichern fehlgeschlagen: {e}"),
@@ -260,7 +355,7 @@ impl App {
         let text = ical::calendar_for_events(self.data.events.iter().filter(|e| e.is_shown(t)));
         if let Some(p) = rfd::FileDialog::new()
             .set_title("iCalendar exportieren")
-            .set_file_name("Veranstaltungen.ics")
+            .set_file_name(format!("{}.ics", safe_file_name(&self.current_name(), "Veranstaltungen")))
             .add_filter("iCalendar", &["ics"])
             .save_file()
         {
@@ -293,7 +388,7 @@ impl App {
         let text = html::page(&self.data, today());
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Webseite exportieren")
-            .set_file_name("veranstaltungen.html")
+            .set_file_name(format!("{}.html", safe_file_name(&self.current_name(), "veranstaltungen")))
             .add_filter("Webseite", &["html", "htm"])
             .save_file()
         {
@@ -320,11 +415,12 @@ impl App {
     }
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
+        let has = self.has_cal();
         ui.horizontal(|ui| {
-            if ribbon_button(ui, "➕", "Neue Veranstaltung").clicked() {
+            if ui.add_enabled_ui(has, |ui| ribbon_button(ui, "➕", "Neue Veranstaltung")).inner.clicked() {
                 self.new_event();
             }
-            let has_sel = self.selected.is_some_and(|i| i < self.data.events.len());
+            let has_sel = has && self.selected.is_some_and(|i| i < self.data.events.len());
             if ui.add_enabled_ui(has_sel, |ui| ribbon_button(ui, "✏", "Bearbeiten")).inner.clicked() {
                 if let Some(i) = self.selected {
                     self.open_edit(i);
@@ -344,14 +440,14 @@ impl App {
                 self.confirm_delete = self.selected;
             }
             ui.separator();
-            if ribbon_button(ui, "📤", "iCalendar exportieren").clicked() {
+            if ui.add_enabled_ui(has, |ui| ribbon_button(ui, "📤", "iCalendar exportieren")).inner.clicked() {
                 self.export_ical_all();
             }
-            if ribbon_button(ui, "🌐", "Webseite exportieren").clicked() {
+            if ui.add_enabled_ui(has, |ui| ribbon_button(ui, "🌐", "Webseite exportieren")).inner.clicked() {
                 self.export_html();
             }
             ui.separator();
-            if ribbon_button(ui, "🧩", "In Zeta Producer einfügen").clicked() {
+            if ui.add_enabled_ui(has, |ui| ribbon_button(ui, "🧩", "In Zeta Producer einfügen")).inner.clicked() {
                 self.zp_open = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -364,6 +460,41 @@ impl App {
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
+        ui.label(RichText::new("Kalender").family(bold()).size(15.0));
+        ui.add_space(2.0);
+        let mut switch = None;
+        ui.horizontal(|ui| {
+            let names: Vec<String> = self.store.calendars.iter().map(|c| c.name.clone()).collect();
+            let shown = if names.is_empty() { "(kein Kalender)".to_string() } else { self.current_name() };
+            egui::ComboBox::from_id_salt("calsel")
+                .selected_text(shown)
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_label(i == self.store.current, n).clicked() && i != self.store.current {
+                            switch = Some(i);
+                        }
+                    }
+                });
+            if ui.small_button("➕").on_hover_text("Neuen Kalender anlegen").clicked() {
+                self.cal_dialog = Some(CalDialog { rename: false, name: String::new(), error: None });
+            }
+            let has = self.has_cal();
+            if ui.add_enabled(has, egui::Button::new("✏").small()).on_hover_text("Kalender umbenennen").clicked() {
+                self.cal_dialog = Some(CalDialog { rename: true, name: self.current_name(), error: None });
+            }
+            if ui.add_enabled(has, egui::Button::new("🗑").small()).on_hover_text("Kalender löschen").clicked() {
+                self.confirm_cal_delete = true;
+            }
+        });
+        if let Some(i) = switch {
+            self.switch_to(i);
+        }
+        ui.add_space(8.0);
+        if !self.has_cal() {
+            ui.label(RichText::new("Noch kein Kalender angelegt.").color(MUTED));
+            return;
+        }
         ui.label(RichText::new("Veranstaltungen").family(bold()).size(15.0));
         ui.add_space(4.0);
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Suchen …").desired_width(f32::INFINITY));
@@ -1278,6 +1409,119 @@ impl App {
         }
     }
 
+    fn calendar_windows(&mut self, ctx: &egui::Context) {
+        if let Some(d) = self.cal_dialog.as_mut() {
+            let mut decision: Option<bool> = None;
+            let title = if d.rename { "Kalender umbenennen" } else { "Neuer Kalender" };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.content_rect().center())
+                .show(ctx, |ui| {
+                    ui.label("Name des Kalenders:");
+                    let resp = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(300.0).hint_text("z. B. Spieleabende 2027"));
+                    resp.request_focus();
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        decision = Some(true);
+                    }
+                    if let Some(e) = &d.error {
+                        ui.label(RichText::new(e).color(DANGER));
+                    }
+                    if !d.rename {
+                        ui.label(RichText::new("Jeder Kalender hat eigene Termine und eigene Einstellungen der Übersicht.").size(12.0).color(MUTED));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("    OK    ").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                            decision = Some(true);
+                        }
+                        if ui.button("Abbrechen").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => {
+                    let name = d.name.trim().to_string();
+                    let rename = d.rename;
+                    let cur = self.store.current;
+                    let taken = self
+                        .store
+                        .calendars
+                        .iter()
+                        .enumerate()
+                        .any(|(i, c)| c.name.eq_ignore_ascii_case(&name) && !(rename && i == cur));
+                    if name.is_empty() {
+                        d.error = Some("Bitte geben Sie einen Namen ein.".into());
+                    } else if taken {
+                        d.error = Some("Einen Kalender mit diesem Namen gibt es schon.".into());
+                    } else {
+                        self.cal_dialog = None;
+                        if rename {
+                            self.rename_calendar(&name);
+                        } else {
+                            self.new_calendar(&name);
+                        }
+                    }
+                }
+                Some(false) => self.cal_dialog = None,
+                None => {}
+            }
+        }
+        if self.confirm_cal_delete {
+            let name = self.current_name();
+            let n = self.data.events.len();
+            let mut decision = None;
+            egui::Window::new("Kalender löschen")
+                .collapsible(false)
+                .resizable(false)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.content_rect().center())
+                .show(ctx, |ui| {
+                    ui.label(format!("Möchten Sie den Kalender „{name}“ wirklich löschen?"));
+                    ui.label(RichText::new(format!("Dabei werden auch seine {n} Veranstaltungen gelöscht.")).color(MUTED));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Löschen").color(Color32::WHITE)).fill(DANGER)).clicked() {
+                            decision = Some(true);
+                        }
+                        if ui.button("Abbrechen").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => {
+                    self.confirm_cal_delete = false;
+                    self.delete_calendar();
+                }
+                Some(false) => self.confirm_cal_delete = false,
+                None => {}
+            }
+        }
+    }
+
+    /// Shown instead of list/calendar while no calendar exists.
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
+            egui::Image::new(&self.logo).paint_at(ui, r);
+            ui.add_space(10.0);
+            ui.label(RichText::new("Willkommen bei ZP Kalender").family(bold()).size(24.0).color(TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Es gibt noch keinen Kalender. Legen Sie den ersten an – zum Beispiel einen für jeden Verein oder jede Website.").color(MUTED));
+            ui.add_space(16.0);
+            let b = egui::Button::new(RichText::new("➕  Ersten Kalender anlegen").size(16.0).color(Color32::WHITE))
+                .fill(ACCENT)
+                .min_size(Vec2::new(240.0, 40.0));
+            if ui.add(b).clicked() {
+                self.cal_dialog = Some(CalDialog { rename: false, name: String::new(), error: None });
+            }
+        });
+    }
+
     fn delete_window(&mut self, ctx: &egui::Context) {
         let Some(i) = self.confirm_delete else { return };
         let Some(ev) = self.data.events.get(i) else {
@@ -1688,6 +1932,12 @@ fn make_desktop_shortcut(exe: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// A name usable as a file name (characters Windows refuses become "_"); `fallback` when empty.
+fn safe_file_name(name: &str, fallback: &str) -> String {
+    let n: String = name.trim().chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    if n.is_empty() { fallback.to_string() } else { n }
+}
+
 /// Byte offset of the n-th character.
 fn byte_at(s: &str, chars: usize) -> usize {
     s.char_indices().nth(chars).map(|(b, _)| b).unwrap_or(s.len())
@@ -1981,6 +2231,10 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(24, 12)))
             .show(ui, |ui| {
+                if !self.has_cal() {
+                    self.welcome(ui);
+                    return;
+                }
                 ui.horizontal(|ui| {
                     tab_button(ui, &mut self.tab, Tab::List, "☰  Liste");
                     tab_button(ui, &mut self.tab, Tab::Calendar, "📅  Kalender");
@@ -2012,6 +2266,7 @@ impl eframe::App for App {
         self.delete_window(&ctx);
         self.zp_window(&ctx);
         self.about_window(&ctx);
+        self.calendar_windows(&ctx);
     }
 }
 
@@ -2029,6 +2284,7 @@ fn main() -> eframe::Result<()> {
     let start_copy: Option<usize> = arg("--copy").and_then(|s| s.parse().ok());
     let start_zeta = args.iter().any(|a| a == "--zeta");
     let start_info = args.iter().any(|a| a == "--info");
+    let start_empty = args.iter().any(|a| a == "--empty");
     let sample_image = arg("--sample-image");
     // Test aid: save the logo as a picture and exit.
     if let Some(out) = arg("--logo") {
@@ -2075,6 +2331,11 @@ fn main() -> eframe::Result<()> {
             app.tab = start_tab;
             if let Some(i) = start_edit {
                 app.open_edit(i);
+            }
+            if start_empty && !app.persist {
+                app.store = model::Store::default();
+                app.data = Data::default();
+                app.selected = None;
             }
             app.zp_open = start_zeta;
             app.about_open = start_info;

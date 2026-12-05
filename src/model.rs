@@ -528,12 +528,68 @@ impl Default for Settings {
     }
 }
 
+/// One calendar: its events and its overview settings.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Data {
     pub events: Vec<Event>,
     pub settings: Settings,
     pub next_id: u64,
+}
+
+/// A named calendar.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Calendar {
+    pub name: String,
+    pub data: Data,
+}
+
+/// Everything the program saves: any number of calendars and which one was open.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Store {
+    pub version: u32,
+    pub calendars: Vec<Calendar>,
+    pub current: usize,
+}
+
+impl Store {
+    /// Reads the saved file. Files from before calendars existed (one list of events) become
+    /// one calendar named after their headline, so nothing is lost.
+    pub fn from_json(text: &str) -> Option<Store> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        if v.get("calendars").is_some() {
+            let mut s: Store = serde_json::from_value(v).ok()?;
+            s.current = s.current.min(s.calendars.len().saturating_sub(1));
+            return Some(s);
+        }
+        if v.get("events").is_some() {
+            let mut data: Data = serde_json::from_value(v).ok()?;
+            // Earlier versions put four sample events into a new file. Unchanged ones are test
+            // data, not the person's: leave them out. Anything edited stays.
+            data.events.retain(|e| !is_untouched_sample(e));
+            if data.events.is_empty() && data.settings == Settings::default() {
+                return Some(Store { version: 2, calendars: Vec::new(), current: 0 });
+            }
+            let name = if data.settings.headline.trim().is_empty() {
+                "Veranstaltungen".to_string()
+            } else {
+                data.settings.headline.trim().to_string()
+            };
+            return Some(Store { version: 2, calendars: vec![Calendar { name, data }], current: 0 });
+        }
+        None
+    }
+
+    /// A store with the sample calendar (only for pictures taken by --screenshot and for tests).
+    pub fn sample() -> Store {
+        Store {
+            version: 2,
+            calendars: vec![Calendar { name: "Beispielkalender".into(), data: sample_data() }],
+            current: 0,
+        }
+    }
 }
 
 pub fn today() -> NaiveDate {
@@ -609,6 +665,33 @@ pub fn date_text(ev: &Event, occ: &Occurrence, line_break: &str) -> String {
         }
     }
     s
+}
+
+/// A sample event exactly as earlier versions created it (same id, name, place and text).
+fn is_untouched_sample(e: &Event) -> bool {
+    const SAMPLES: [(u64, &str, &str, &[&str]); 4] = [
+        (
+            1,
+            "Spieleabend",
+            "Gemeindehaus",
+            &[
+                "Offener Spieleabend für alle – neue Gesichter sind willkommen.",
+                "Offener Spieleabend für alle.\nNeue Gesichter sind <b>herzlich willkommen</b>!",
+            ],
+        ),
+        (2, "Flohmarkt", "Marktplatz", &["Stöbern, tauschen, verkaufen."]),
+        (3, "Sommerfest", "Stadtpark", &["Drei Tage Musik, Essen und Spiele."]),
+        (4, "Jahreshauptversammlung", "Gemeindehaus", &["Berichte, Wahlen und Ausblick."]),
+    ];
+    SAMPLES.iter().any(|(id, name, venue, texts)| {
+        e.id == *id
+            && e.name == *name
+            && e.venue == *venue
+            && texts.contains(&e.shortdescription.as_str())
+            && e.description.is_empty()
+            && e.venuelink.is_empty()
+            && e.image.is_empty()
+    })
 }
 
 pub fn sample_data() -> Data {
@@ -738,6 +821,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(r.dates(d(2027, 1, 1), d(2030, 1, 1)), vec![d(2027, 1, 1), d(2027, 1, 3), d(2027, 1, 5), d(2027, 1, 7)]);
+    }
+
+    #[test]
+    fn old_file_becomes_one_calendar() {
+        // only untouched sample events and default settings: no calendar at all
+        let old = serde_json::to_string(&sample_data()).unwrap();
+        assert!(Store::from_json(&old).unwrap().calendars.is_empty());
+        // an own event and an edited sample stay, untouched samples go
+        let mut d = sample_data();
+        d.events[2].shortdescription = "Geändert".into();
+        d.events.push(Event { id: 5, name: "Eigener Termin".into(), ..Default::default() });
+        let s = Store::from_json(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(s.calendars.len(), 1);
+        assert_eq!(s.calendars[0].name, "Veranstaltungen");
+        let names: Vec<&str> = s.calendars[0].data.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Sommerfest", "Eigener Termin"]);
+        let new = serde_json::to_string(&s).unwrap();
+        assert_eq!(Store::from_json(&new).unwrap().calendars[0].data.events.len(), 2);
+        let empty = Store::from_json("{\"version\":2,\"calendars\":[],\"current\":0}").unwrap();
+        assert!(empty.calendars.is_empty());
     }
 
     #[test]
