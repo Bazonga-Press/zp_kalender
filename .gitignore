@@ -1,0 +1,8 @@
+# build output
+/target/
+# test pictures and pages made while checking the app
+/shots/
+# the ready-made program (published as a release download instead)
+*.exe
+# settings that only fit the computer the app was built on
+/.cargo/
