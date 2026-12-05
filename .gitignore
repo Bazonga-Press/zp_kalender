@@ -6,3 +6,5 @@
 *.exe
 # settings that only fit the computer the app was built on
 /.cargo/
+# the local helper that publishes this repository
+/Auf GitHub veroeffentlichen.cmd
