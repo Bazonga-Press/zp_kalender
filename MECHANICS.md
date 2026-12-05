@@ -12,6 +12,11 @@ oder Datei:Zeile (Bausteine).
   Eine Datei im alten Format wird zu einem Kalender „Veranstaltungen“ (bzw. der Überschrift);
   unveränderte Beispieltermine früherer Versionen (id 1–4, Name/Ort/Text wie erzeugt) werden dabei weggelassen.
   Bleiben weder Termine noch geänderte Einstellungen übrig, entsteht kein Kalender.
+* Vor jeder Umstellung einer alten Datei legt das Programm daneben eine Sicherung an
+  (`veranstaltungen-sicherung-JJJJMMTT-HHMMSS.json`).
+* „Kalender importieren …“ übernimmt die Kalender einer anderen Datei (altes oder neues Format);
+  belegte Namen bekommen „ (2)“, „ (3)“ …, danach lässt sich der Name gleich anpassen.
+* Einmalige Umstellung mit Namen: `--convert-old <Datei> --name <Name>` (übernimmt alle Termine unverändert).
 
 ## Einbinden in Zeta Producer (neu)
 * Der Baustein „Quelltext (HTML, PHP, JS…)“ gibt sein Feld `Text` unverändert aus

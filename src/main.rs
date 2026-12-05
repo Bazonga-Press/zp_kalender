@@ -153,7 +153,12 @@ impl App {
         // Without a saved file there is no calendar and no sample events; the sample calendar
         // only appears in pictures taken with --screenshot.
         let store = if persist {
-            std::fs::read_to_string(&path).ok().and_then(|s| model::Store::from_json(&s)).unwrap_or_default()
+            let text = std::fs::read_to_string(&path).ok();
+            // An old-format file is kept as a backup before the new format replaces it on saving.
+            if text.as_deref().is_some_and(is_old_format) {
+                let _ = backup_file(&path);
+            }
+            text.and_then(|s| model::Store::from_json(&s)).unwrap_or_default()
         } else {
             model::Store::sample()
         };
@@ -267,6 +272,43 @@ impl App {
         self.confirm_delete = None;
         self.save();
         self.status = format!("Kalender „{name}“ gelöscht.");
+    }
+
+    /// Add the calendars of another ZP Kalender file (old or new format). Names already in use get
+    /// " (2)", " (3)" … ; the first imported calendar is opened and offered for renaming.
+    fn import_calendars(&mut self) {
+        let Some(p) = rfd::FileDialog::new()
+            .set_title("Kalender importieren")
+            .add_filter("ZP-Kalender-Datei", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(imported) = std::fs::read_to_string(&p).ok().and_then(|s| model::Store::from_json(&s)) else {
+            self.status = "Diese Datei enthält keinen Kalender.".into();
+            return;
+        };
+        if imported.calendars.is_empty() {
+            self.status = "Diese Datei enthält keine eigenen Termine.".into();
+            return;
+        }
+        self.sync();
+        let first = self.store.calendars.len();
+        let count = imported.calendars.len();
+        for mut c in imported.calendars {
+            let base = if c.name.trim().is_empty() { "Importiert".to_string() } else { c.name.trim().to_string() };
+            let mut name = base.clone();
+            let mut k = 2;
+            while self.store.calendars.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+                name = format!("{base} ({k})");
+                k += 1;
+            }
+            c.name = name;
+            self.store.calendars.push(c);
+        }
+        self.switch_to(first);
+        self.cal_dialog = Some(CalDialog { rename: true, name: self.current_name(), error: None });
+        self.status = format!("{count} Kalender importiert – Name kann jetzt angepasst werden.");
     }
 
     fn current_name(&self) -> String {
@@ -463,6 +505,7 @@ impl App {
         ui.label(RichText::new("Kalender").family(bold()).size(15.0));
         ui.add_space(2.0);
         let mut switch = None;
+        let mut import_req = false;
         ui.horizontal(|ui| {
             let names: Vec<String> = self.store.calendars.iter().map(|c| c.name.clone()).collect();
             let shown = if names.is_empty() { "(kein Kalender)".to_string() } else { self.current_name() };
@@ -487,8 +530,14 @@ impl App {
                 self.confirm_cal_delete = true;
             }
         });
+        if ui.small_button("📥 Kalender importieren …").on_hover_text("Kalender aus einer anderen ZP-Kalender-Datei übernehmen (auch alte Dateien)").clicked() {
+            import_req = true;
+        }
         if let Some(i) = switch {
             self.switch_to(i);
+        }
+        if import_req {
+            self.import_calendars();
         }
         ui.add_space(8.0);
         if !self.has_cal() {
@@ -1932,6 +1981,46 @@ fn make_desktop_shortcut(exe: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// Before an old-format file is turned into the new format, keep a copy of it beside it
+/// ("veranstaltungen-sicherung-JJJJMMTT-HHMMSS.json"). Returns the copy's path.
+fn backup_file(path: &std::path::Path) -> Option<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let target = path.with_file_name(format!("veranstaltungen-sicherung-{stamp}.json"));
+    std::fs::copy(path, &target).ok().map(|_| target)
+}
+
+/// True when the saved text is in the format from before calendars existed.
+fn is_old_format(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(|v| v.get("calendars").is_none() && v.get("events").is_some())
+        .unwrap_or(false)
+}
+
+/// Turn an old calendar file into the program's file with one calendar called `name`
+/// (backup first). Used once for the person's existing file: --convert-old <file> --name <name>.
+fn convert_old(src: &std::path::Path, name: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(src).map_err(|e| format!("Datei nicht lesbar: {e}"))?;
+    if !is_old_format(&text) {
+        return Err("Die Datei ist nicht im alten Format.".into());
+    }
+    let backup = backup_file(src).ok_or("Sicherungskopie konnte nicht angelegt werden.")?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let data: Data = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    let n = data.events.len();
+    let store = model::Store {
+        version: 2,
+        calendars: vec![model::Calendar { name: name.to_string(), data }],
+        current: 0,
+    };
+    let out = serde_json::to_string_pretty(&store).map_err(|e| e.to_string())?;
+    let target = data_path();
+    if let Some(dir) = target.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(&target, out).map_err(|e| format!("Speichern fehlgeschlagen: {e}"))?;
+    Ok(format!("{n} Termine als Kalender „{name}“ übernommen; Sicherung: {}", backup.display()))
+}
+
 /// A name usable as a file name (characters Windows refuses become "_"); `fallback` when empty.
 fn safe_file_name(name: &str, fallback: &str) -> String {
     let n: String = name.trim().chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
@@ -2286,6 +2375,18 @@ fn main() -> eframe::Result<()> {
     let start_info = args.iter().any(|a| a == "--info");
     let start_empty = args.iter().any(|a| a == "--empty");
     let sample_image = arg("--sample-image");
+    // One-off: turn an old calendar file into a named calendar, write a result note and exit.
+    if let Some(src) = arg("--convert-old") {
+        let name = arg("--name").unwrap_or_else(|| "Veranstaltungen".into());
+        let msg = match convert_old(std::path::Path::new(&src), &name) {
+            Ok(m) => format!("OK: {m}"),
+            Err(e) => format!("FEHLER: {e}"),
+        };
+        if let Some(note) = arg("--result") {
+            let _ = std::fs::write(note, msg);
+        }
+        return Ok(());
+    }
     // Test aid: save the logo as a picture and exit.
     if let Some(out) = arg("--logo") {
         let _ = image::save_buffer(out, &logo::logo_rgba(256), 256, 256, image::ColorType::Rgba8);
